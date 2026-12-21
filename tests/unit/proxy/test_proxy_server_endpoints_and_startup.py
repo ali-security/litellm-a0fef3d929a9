@@ -3608,6 +3608,93 @@ async def test_startup_initializes_string_callbacks_after_all_litellm_settings_l
     assert "s3_v2" not in litellm.failure_callback
 
 
+@pytest.mark.parametrize(
+    ("config_text", "expected_warnings"),
+    [
+        ("assistant_settings:\n  custom_llm_provider: openai\n  litellm_params: {}\n", 1),
+        ("litellm_settings: {}\n", 0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_load_config_warns_when_the_ignored_assistant_settings_is_configured(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, config_text: str, expected_warnings: int
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(config_text)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_server_module.ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "assistant_settings" in record.getMessage()
+    ]
+    assert len(warnings) == expected_warnings, caplog.text
+    assert all("/openai pass-through" in message for message in warnings), caplog.text
+
+
+_REMOVED_ASSISTANTS_API_REQUESTS: Final = (
+    ("GET", "/v1/assistants", "/v1/assistants"),
+    ("GET", "/assistants", "/assistants"),
+    ("POST", "/v1/assistants", "/v1/assistants"),
+    ("POST", "/assistants", "/assistants"),
+    ("DELETE", "/v1/assistants/{assistant_id:path}", "/v1/assistants/asst_victim"),
+    ("DELETE", "/assistants/{assistant_id:path}", "/assistants/asst_victim"),
+    ("POST", "/v1/threads", "/v1/threads"),
+    ("POST", "/threads", "/threads"),
+    ("GET", "/v1/threads/{thread_id}", "/v1/threads/thread_victim"),
+    ("GET", "/threads/{thread_id}", "/threads/thread_victim"),
+    ("POST", "/v1/threads/{thread_id}/messages", "/v1/threads/thread_victim/messages"),
+    ("POST", "/threads/{thread_id}/messages", "/threads/thread_victim/messages"),
+    ("GET", "/v1/threads/{thread_id}/messages", "/v1/threads/thread_victim/messages"),
+    ("GET", "/threads/{thread_id}/messages", "/threads/thread_victim/messages"),
+    ("POST", "/v1/threads/{thread_id}/runs", "/v1/threads/thread_victim/runs"),
+    ("POST", "/threads/{thread_id}/runs", "/threads/thread_victim/runs"),
+)
+
+
+@pytest.mark.parametrize(("method", "route_path", "request_path"), _REMOVED_ASSISTANTS_API_REQUESTS)
+def test_the_proxy_no_longer_serves_the_assistants_and_threads_routes(
+    method: str, route_path: str, request_path: str
+) -> None:
+    """CVE-2026-154864: the /assistants and /threads handlers had no authorization on the assistant
+    and thread ids a caller passed, so any key could list, read, run or delete them. The routes are
+    removed, so a request for one must not reach a proxy_server handler."""
+    from starlette.routing import Match
+
+    api_routes: Final = [route for route in app.routes if isinstance(route, fastapi.routing.APIRoute)]
+    served: Final = {(served_method, route.path) for route in api_routes for served_method in route.methods or ()}
+    assert (method, route_path) not in served
+
+    scope: Final = {"type": "http", "method": method, "path": request_path, "root_path": ""}
+    proxy_server_handlers: Final = [
+        route.path
+        for route in api_routes
+        if getattr(route.endpoint, "__module__", None) == proxy_server_module.__name__
+        and route.matches(scope)[0] is Match.FULL
+    ]
+    assert proxy_server_handlers == []
+
+
+@pytest.mark.parametrize(
+    "handler_name",
+    [
+        "get_assistants",
+        "create_assistant",
+        "delete_assistant",
+        "create_threads",
+        "get_thread",
+        "add_messages",
+        "get_messages",
+        "run_thread",
+        "async_assistants_data_generator",
+    ],
+)
+def test_the_assistants_and_threads_handlers_are_removed_from_the_proxy(handler_name: str) -> None:
+    assert not hasattr(proxy_server_module, handler_name)
+
+
 def test_startup_hands_router_to_every_registered_prompt_injection_detector(monkeypatch):
     from litellm.proxy._types import LiteLLMPromptInjectionParams
     from litellm.proxy.hooks.prompt_injection_detection import OPTIONAL_PromptInjectionDetection
